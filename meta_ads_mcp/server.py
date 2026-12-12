@@ -1,7 +1,19 @@
-"""MCP server for Meta (Facebook/Instagram) ad campaign management."""
+"""MCP server for Meta (Facebook/Instagram) ad campaign management.
+
+Safety model (changed from 0.2.0; see REVIEW.md):
+- Live writes need the operator to set META_ADS_ALLOW_LIVE=1 in the server's
+  environment. The model cannot set that, so it is a real gate, not a flag the
+  model can self-approve.
+- Every live write also needs confirm=True (kept for an explicit review step).
+- Every object ID must be numeric and must belong to META_AD_ACCOUNT_ID.
+- Live budget changes require META_ADS_MAX_DAILY_BUDGET_CENTS to be set.
+- The access token is sent in the Authorization header, never in the URL.
+- Every HTTP call has a timeout.
+"""
 
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,9 +23,15 @@ from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("meta-ads")
 
+REQUEST_TIMEOUT = (5, 30)  # (connect, read) seconds
+_NUMERIC_ID = re.compile(r"^\d{1,25}$")
+_ACCOUNT_ID = re.compile(r"^(act_)?\d{1,25}$")
+_IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
+_TRUE_VALUES = {"1", "true", "yes"}
+
 
 # ---------------------------------------------------------------------------
-# Meta API client (self-contained, no click dependency)
+# Meta API client
 # ---------------------------------------------------------------------------
 
 class MetaAPIError(Exception):
@@ -29,6 +47,11 @@ class MetaAdsAPI:
     """Lightweight wrapper around the Meta Marketing API."""
 
     def __init__(self, access_token, ad_account_id, page_id, api_version="v21.0", dry_run=False):
+        ad_account_id = str(ad_account_id).strip()
+        if ad_account_id.startswith("act_"):
+            ad_account_id = ad_account_id[4:]
+        if not _NUMERIC_ID.match(ad_account_id):
+            raise ValueError("META_AD_ACCOUNT_ID must be numeric (with or without the act_ prefix).")
         self.access_token = access_token
         self.ad_account_id = ad_account_id
         self.act_id = f"act_{ad_account_id}"
@@ -41,13 +64,11 @@ class MetaAdsAPI:
     def _request(self, method, endpoint, **kwargs):
         """Make an API request to the Meta Graph API."""
         url = f"{self.base_url}/{endpoint}"
-        kwargs.setdefault("params", {})
-        kwargs["params"]["access_token"] = self.access_token
+        params = dict(kwargs.pop("params", {}) or {})
 
         if self.dry_run:
             self._dry_run_counter += 1
             fake_id = f"dry_run_{self._dry_run_counter}"
-            params = {k: v for k, v in kwargs.get("params", {}).items() if k != "access_token"}
             print(f"[DRY RUN] {method} {endpoint}", file=sys.stderr)
             if params:
                 preview = json.dumps(params, indent=2)
@@ -56,36 +77,60 @@ class MetaAdsAPI:
                 print(f"  Params: {preview}", file=sys.stderr)
             return {"id": fake_id}
 
-        resp = getattr(requests, method.lower())(url, **kwargs)
+        headers = {"Authorization": f"Bearer {self.access_token}"}
+        try:
+            resp = getattr(requests, method.lower())(
+                url, params=params, headers=headers, timeout=REQUEST_TIMEOUT, **kwargs
+            )
+        except requests.RequestException as exc:
+            # Do not include str(exc): it can contain the request URL.
+            raise MetaAPIError(0, f"Network error calling {method} {endpoint}: {type(exc).__name__}") from None
 
         if resp.status_code != 200:
             try:
                 error_data = resp.json().get("error", {})
-                message = error_data.get("message", resp.text)
+                message = error_data.get("message", "Meta API error")
                 error_code = error_data.get("code")
             except Exception:
-                message = resp.text
+                message = "Meta API error (non-JSON response)"
                 error_code = None
             raise MetaAPIError(resp.status_code, message, error_code)
 
         return resp.json()
 
+    def assert_in_account(self, object_id):
+        """Reject any object that does not belong to the configured ad account.
+
+        Skipped in dry-run, where the API is never called.
+        """
+        _validate_id(object_id, "object_id", allow_act=True)
+        if self.dry_run or object_id == self.act_id or object_id == self.ad_account_id:
+            return "skipped" if self.dry_run else "ok"
+        data = self._request("GET", object_id, params={"fields": "account_id"})
+        owner = str(data.get("account_id", ""))
+        if owner != self.ad_account_id:
+            raise ValueError(
+                f"object {object_id} belongs to account {owner or 'unknown'}, "
+                f"not the configured account {self.ad_account_id}. Refusing."
+            )
+        return "ok"
+
     def upload_image(self, image_path):
         """Upload an ad image. Returns the image hash."""
-        from pathlib import Path
-        path = Path(image_path)
+        path = _validate_image_path(image_path)
+        content_type = _IMAGE_TYPES[path.suffix.lower()]
         with open(path, "rb") as f:
             result = self._request(
                 "POST",
                 f"{self.act_id}/adimages",
-                files={"filename": (path.name, f, "image/png")},
+                files={"filename": (path.name, f, content_type)},
             )
         if self.dry_run:
             return "dry_run_hash"
         images = result.get("images", {})
         for key, val in images.items():
             return val.get("hash")
-        raise MetaAPIError(0, f"Unexpected image upload response: {result}")
+        raise MetaAPIError(0, "Unexpected image upload response")
 
     def create_campaign(self, name, objective="OUTCOME_TRAFFIC", status="PAUSED", special_ad_categories=None):
         """Create an ad campaign. Returns the campaign ID."""
@@ -106,7 +151,7 @@ class MetaAdsAPI:
                       optimization_goal="LINK_CLICKS", billing_event="IMPRESSIONS",
                       bid_strategy="LOWEST_COST_WITHOUT_CAP", status="PAUSED"):
         """Create an ad set with targeting. Returns the ad set ID."""
-        _check_daily_budget_limit(daily_budget, "create_ad_set")
+        _check_daily_budget_limit(daily_budget, "create_ad_set", dry_run=self.dry_run)
         targeting_spec = {
             "age_min": targeting.get("age_min", 18),
             "age_max": targeting.get("age_max", 65),
@@ -184,6 +229,7 @@ class MetaAdsAPI:
 
     def get_campaign(self, campaign_id, fields="name,status,objective,daily_budget"):
         """Get campaign details."""
+        _validate_id(campaign_id, "campaign_id")
         return self._request("GET", campaign_id, params={"fields": fields})
 
     def get_ad_account(self, fields="id,name,account_status,currency,timezone_name,amount_spent,balance"):
@@ -219,11 +265,13 @@ class MetaAdsAPI:
 
     def get_ad_sets(self, campaign_id, fields="name,status,daily_budget"):
         """Get ad sets for a campaign."""
+        _validate_id(campaign_id, "campaign_id")
         result = self._request("GET", f"{campaign_id}/adsets", params={"fields": fields})
         return result.get("data", [])
 
     def get_ads(self, campaign_id, fields="name,status,effective_status"):
         """Get ads for a campaign."""
+        _validate_id(campaign_id, "campaign_id")
         result = self._request("GET", f"{campaign_id}/ads", params={"fields": fields})
         return result.get("data", [])
 
@@ -236,6 +284,7 @@ class MetaAdsAPI:
         limit=25,
     ):
         """Get insights for an account, campaign, ad set, or ad."""
+        _validate_id(object_id, "object_id", allow_act=True)
         params = {
             "fields": fields,
             "date_preset": date_preset,
@@ -247,12 +296,16 @@ class MetaAdsAPI:
         return result.get("data", [])
 
     def update_status(self, object_id, status):
-        """Update the status of a campaign, ad set, or ad."""
+        """Update the status of a campaign, ad set, or ad. Scope-checked."""
+        _validate_id(object_id, "object_id")
+        self.assert_in_account(object_id)
         return self._request("POST", object_id, params={"status": status})
 
     def update_daily_budget(self, object_id, daily_budget_cents):
-        """Update daily budget for a campaign or ad set."""
-        _check_daily_budget_limit(daily_budget_cents, "update_daily_budget")
+        """Update daily budget for a campaign or ad set. Scope-checked."""
+        _validate_id(object_id, "object_id")
+        _check_daily_budget_limit(daily_budget_cents, "update_daily_budget", dry_run=self.dry_run)
+        self.assert_in_account(object_id)
         return self._request(
             "POST",
             object_id,
@@ -260,15 +313,18 @@ class MetaAdsAPI:
         )
 
     def delete_campaign(self, campaign_id):
-        """Delete a campaign (sets status to DELETED)."""
+        """Set a campaign to DELETED (Meta's soft delete). Scope-checked."""
         return self.update_status(campaign_id, "DELETED")
 
 
 # ---------------------------------------------------------------------------
-# Helper
+# Helpers
 # ---------------------------------------------------------------------------
 
 def _get_api(dry_run: bool = False) -> MetaAdsAPI:
+    missing = [k for k in ("META_ACCESS_TOKEN", "META_AD_ACCOUNT_ID", "META_PAGE_ID") if not os.environ.get(k)]
+    if missing:
+        raise ValueError(f"Missing environment variables: {', '.join(missing)}")
     return MetaAdsAPI(
         access_token=os.environ["META_ACCESS_TOKEN"],
         ad_account_id=os.environ["META_AD_ACCOUNT_ID"],
@@ -276,6 +332,38 @@ def _get_api(dry_run: bool = False) -> MetaAdsAPI:
         api_version=os.environ.get("META_API_VERSION", "v21.0"),
         dry_run=dry_run,
     )
+
+
+def _validate_id(value, what="id", allow_act=False):
+    text = str(value).strip() if value is not None else ""
+    pattern = _ACCOUNT_ID if allow_act else _NUMERIC_ID
+    if not pattern.match(text):
+        raise ValueError(f"{what} must be a numeric Meta ID, got {value!r}.")
+    return text
+
+
+def _validate_image_path(image_path) -> Path:
+    path = Path(str(image_path)).expanduser()
+    if path.suffix.lower() not in _IMAGE_TYPES:
+        raise ValueError("image_path must end in .png, .jpg or .jpeg.")
+    if not path.is_file():
+        raise ValueError(f"image_path does not exist or is not a file: {path.name}")
+    return path
+
+
+def _validate_ads(ads) -> None:
+    if not isinstance(ads, list):
+        raise ValueError("ads must be a list.")
+    required = ("name", "image_path", "primary_text", "link")
+    for i, ad in enumerate(ads):
+        if not isinstance(ad, dict):
+            raise ValueError(f"ads[{i}] must be an object.")
+        missing = [k for k in required if not ad.get(k)]
+        if missing:
+            raise ValueError(f"ads[{i}] is missing: {', '.join(missing)}.")
+        if not str(ad["link"]).startswith(("https://", "http://")):
+            raise ValueError(f"ads[{i}].link must start with http:// or https://.")
+        _validate_image_path(ad["image_path"])
 
 
 def _audit_log_path() -> Path:
@@ -320,6 +408,17 @@ def _add_audit_warning(result: dict, warning: str | None) -> dict:
     return result
 
 
+def _require_live_gate(dry_run: bool, action: str) -> None:
+    """Live writes need the operator's environment opt-in, which the model cannot set."""
+    if dry_run:
+        return
+    if os.environ.get("META_ADS_ALLOW_LIVE", "").strip().lower() not in _TRUE_VALUES:
+        raise ValueError(
+            f"{action} is a live write, and live writes are disabled. The operator must set "
+            "META_ADS_ALLOW_LIVE=1 in the server environment to allow them."
+        )
+
+
 def _require_confirmation(confirm: bool, action: str) -> None:
     if not confirm:
         raise ValueError(
@@ -327,11 +426,18 @@ def _require_confirmation(confirm: bool, action: str) -> None:
         )
 
 
-def _check_daily_budget_limit(daily_budget_cents: int, action: str) -> None:
+def _check_daily_budget_limit(daily_budget_cents, action: str, dry_run: bool = False) -> None:
+    if isinstance(daily_budget_cents, bool) or not isinstance(daily_budget_cents, int):
+        raise ValueError(f"{action} daily_budget_cents must be an integer.")
     if daily_budget_cents <= 0:
         raise ValueError(f"{action} daily_budget_cents must be positive.")
     raw_limit = os.environ.get("META_ADS_MAX_DAILY_BUDGET_CENTS")
     if not raw_limit:
+        if not dry_run:
+            raise ValueError(
+                "META_ADS_MAX_DAILY_BUDGET_CENTS must be set before live budget changes. "
+                "Its unit is the account currency's minor unit (paise for INR)."
+            )
         return
     try:
         limit = int(raw_limit)
@@ -373,28 +479,26 @@ def create_meta_campaign(
 
     Each item in `ads` is a dict with:
       - name (str): ad name
-      - image_path (str): absolute path to image file on disk
+      - image_path (str): absolute path to a .png/.jpg/.jpeg file on disk
       - primary_text (str): ad body copy
-      - headline (str): ad headline
-      - link (str): destination URL
-      - cta (str, optional): call-to-action button, default "LEARN_MORE"
-      - description (str, optional): ad description text
+      - link (str): destination URL (http or https)
+      - headline (str, optional)
+      - cta (str, optional): default "LEARN_MORE"
+      - description (str, optional)
 
-    daily_budget_cents: budget in cents. 1000 = $10/day, 3000 = $30/day.
-
-    dry_run: when True (default), simulates all API calls without spending money.
-    Set dry_run=False to actually deploy. All campaigns start as PAUSED regardless.
-    confirm: required when dry_run=False. This is the approval gate.
-
-    Valid objectives: OUTCOME_TRAFFIC, OUTCOME_AWARENESS, OUTCOME_ENGAGEMENT,
-    OUTCOME_LEADS, OUTCOME_SALES, OUTCOME_APP_PROMOTION
-
-    Valid CTAs: LEARN_MORE, SIGN_UP, DOWNLOAD, SHOP_NOW, BOOK_NOW, GET_OFFER,
-    SUBSCRIBE, CONTACT_US, APPLY_NOW, WATCH_MORE, INSTALL_MOBILE_APP
+    daily_budget_cents: budget in the account currency's minor unit (paise for INR).
+    dry_run: when True (default), simulates all API calls.
+    Live runs need the operator to set META_ADS_ALLOW_LIVE=1, plus dry_run=False
+    and confirm=True. All campaigns start as PAUSED regardless.
     """
+    _require_live_gate(dry_run, "create_meta_campaign")
     if not dry_run:
         _require_confirmation(confirm, "create_meta_campaign")
         _check_audit_log_writable()
+    # Validate everything before the first API call, so bad input cannot leave
+    # a half-built campaign behind.
+    _check_daily_budget_limit(daily_budget_cents, "create_meta_campaign", dry_run=dry_run)
+    _validate_ads(ads)
     api = _get_api(dry_run=dry_run)
 
     targeting = {
@@ -451,7 +555,7 @@ def create_meta_campaign(
             creative_id = api.create_ad_creative(
                 name=f"{ad['name']} - Creative",
                 image_hash=image_hashes[ad["name"]],
-                primary_text=ad["primary_text"].strip(),
+                primary_text=str(ad["primary_text"]).strip(),
                 headline=ad.get("headline", ""),
                 description=ad.get("description", ""),
                 link=ad["link"],
@@ -550,6 +654,8 @@ def get_meta_insights(
     """
     api = _get_api()
     target = object_id or api.act_id
+    _validate_id(target, "object_id", allow_act=True)
+    api.assert_in_account(target)
     insights = api.get_insights(
         object_id=target,
         level=level or None,
@@ -569,12 +675,15 @@ def get_meta_insights(
 def upload_ad_image(image_path: str, dry_run: bool = True, confirm: bool = False) -> dict:
     """Upload an image to the configured Meta ad account.
 
-    dry_run defaults to True. Set dry_run=False and confirm=True to upload.
+    dry_run defaults to True. Live uploads need META_ADS_ALLOW_LIVE=1 set by
+    the operator, plus dry_run=False and confirm=True.
     Returns an image hash that can be used in ad creatives.
     """
+    _require_live_gate(dry_run, "upload_ad_image")
     if not dry_run:
         _require_confirmation(confirm, "upload_ad_image")
         _check_audit_log_writable()
+    _validate_image_path(image_path)
     api = _get_api(dry_run=dry_run)
     image_hash = api.upload_image(image_path)
     result = {"dry_run": dry_run, "confirmed": confirm, "image_hash": image_hash}
@@ -597,9 +706,12 @@ def update_daily_budget(
 ) -> dict:
     """Update daily budget for a campaign or ad set.
 
-    dry_run defaults to True. Set dry_run=False and confirm=True after review.
-    If META_ADS_MAX_DAILY_BUDGET_CENTS is set, the budget cannot exceed it.
+    dry_run defaults to True. Live changes need META_ADS_ALLOW_LIVE=1 set by
+    the operator, plus dry_run=False and confirm=True. META_ADS_MAX_DAILY_BUDGET_CENTS
+    must be set for live changes, and the budget cannot exceed it.
     """
+    _validate_id(object_id, "object_id")
+    _require_live_gate(dry_run, "update_daily_budget")
     if not dry_run:
         _require_confirmation(confirm, "update_daily_budget")
         _check_audit_log_writable()
@@ -637,11 +749,16 @@ def bulk_update_campaign_status(
     """Bulk pause, activate, or delete campaigns.
 
     status must be PAUSED, ACTIVE, or DELETED. dry_run defaults to True.
-    Set dry_run=False and confirm=True after reviewing the campaign IDs.
+    Live runs need META_ADS_ALLOW_LIVE=1 set by the operator, plus dry_run=False
+    and confirm=True. Every ID must belong to the configured ad account.
     """
+    if not isinstance(campaign_ids, list) or not campaign_ids:
+        raise ValueError("campaign_ids must be a non-empty list of IDs.")
+    campaign_ids = [_validate_id(c, "campaign_id") for c in campaign_ids]
     status = status.upper()
     if status not in {"PAUSED", "ACTIVE", "DELETED"}:
         raise ValueError("status must be PAUSED, ACTIVE, or DELETED.")
+    _require_live_gate(dry_run, "bulk_update_campaign_status")
     if not dry_run:
         _require_confirmation(confirm, "bulk_update_campaign_status")
         _check_audit_log_writable()
@@ -706,7 +823,9 @@ def get_campaign_status(campaign_id: str) -> dict:
     Returns campaign name, status, objective, and lists of ad sets and ads
     with their statuses and budgets.
     """
+    _validate_id(campaign_id, "campaign_id")
     api = _get_api()
+    api.assert_in_account(campaign_id)
     campaign = api.get_campaign(campaign_id, fields="id,name,status,objective,daily_budget")
     ad_sets = api.get_ad_sets(campaign_id, fields="id,name,status,daily_budget")
     ads = api.get_ads(campaign_id, fields="id,name,status,effective_status")
@@ -741,7 +860,12 @@ def get_campaign_status(campaign_id: str) -> dict:
 
 @mcp.tool()
 def pause_campaign(campaign_id: str) -> dict:
-    """Pause a live Meta campaign. Safe to call on already-paused campaigns."""
+    """Pause a live Meta campaign. Safe to call on already-paused campaigns.
+
+    Pausing is the safe direction, so it does not need the live-write gate,
+    but the campaign must belong to the configured ad account.
+    """
+    _validate_id(campaign_id, "campaign_id")
     _check_audit_log_writable()
     api = _get_api()
     api.update_status(campaign_id, "PAUSED")
@@ -753,9 +877,11 @@ def pause_campaign(campaign_id: str) -> dict:
 def activate_campaign(campaign_id: str, confirm: bool = False) -> dict:
     """Activate (unpause) a Meta campaign. This will resume ad spending.
 
-    The campaign must have a valid payment method and approved creatives.
-    Set confirm=True after reviewing the campaign in Ads Manager.
+    Needs META_ADS_ALLOW_LIVE=1 set by the operator, plus confirm=True after
+    reviewing the campaign in Ads Manager.
     """
+    _validate_id(campaign_id, "campaign_id")
+    _require_live_gate(False, "activate_campaign")
     _require_confirmation(confirm, "activate_campaign")
     _check_audit_log_writable()
     api = _get_api()
@@ -769,10 +895,13 @@ def activate_campaign(campaign_id: str, confirm: bool = False) -> dict:
 
 @mcp.tool()
 def delete_campaign(campaign_id: str, confirm: bool = False) -> dict:
-    """Permanently delete a Meta campaign. This cannot be undone.
+    """Delete a Meta campaign (Meta sets its status to DELETED).
 
-    Set confirm=True after reviewing the campaign ID.
+    Needs META_ADS_ALLOW_LIVE=1 set by the operator, plus confirm=True after
+    reviewing the campaign ID.
     """
+    _validate_id(campaign_id, "campaign_id")
+    _require_live_gate(False, "delete_campaign")
     _require_confirmation(confirm, "delete_campaign")
     _check_audit_log_writable()
     api = _get_api()
